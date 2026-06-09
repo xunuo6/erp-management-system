@@ -170,11 +170,6 @@
         .analytics-grid { display:grid; grid-template-columns:2fr 1fr; gap:20px; margin-bottom:20px; }
         .analytics-grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:20px; margin-bottom:20px; }
         .chart-toolbar { display:flex; align-items:center; gap:8px; }
-        .segmented { display:inline-flex; border:1px solid var(--border); border-radius:8px; overflow:hidden; background:#fff; }
-        .segmented button { border:0; border-right:1px solid var(--border); background:#fff; color:var(--text-muted); padding:6px 12px; font-size:12px; cursor:pointer; }
-        .segmented button:last-child { border-right:0; }
-        .segmented button.active { background:var(--primary); color:#fff; }
-        .line-chart { width:100%; min-height:260px; }
         .chart-summary { display:flex; gap:14px; flex-wrap:wrap; margin-top:10px; color:var(--text-muted); font-size:12px; }
         .chart-summary strong { color:var(--text); }
         .rank-list { display:flex; flex-direction:column; gap:10px; }
@@ -192,6 +187,7 @@
             .analytics-grid, .analytics-grid-2 { grid-template-columns:1fr; }
         }
     </style>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 </head>
 <body>
 
@@ -273,19 +269,25 @@
             </div>
             <div class="stats-grid" id="statsGrid"></div>
 
+            <div class="card" style="margin-bottom:20px;">
+                <div class="card-header"><h3>⚠️ 库存预警</h3><span id="alertCount"></span></div>
+                <div id="alertList"></div>
+            </div>
+
             <div class="analytics-grid">
                 <div class="card">
                     <div class="card-header">
                         <h3>📈 销售额趋势</h3>
                         <div class="chart-toolbar">
-                            <div class="segmented">
-                                <button id="trendDayBtn" class="active" onclick="setSalesTrendPeriod('day')">按日</button>
-                                <button id="trendMonthBtn" onclick="setSalesTrendPeriod('month')">按月</button>
-                            </div>
-                            <button class="btn btn-outline btn-sm" onclick="loadAnalytics()">刷新</button>
+                            <input type="date" id="trendStartDate" class="form-input" style="width:140px;padding:6px 8px;" onchange="loadSalesTrend()">
+                            <span style="color:var(--text-muted);">至</span>
+                            <input type="date" id="trendEndDate" class="form-input" style="width:140px;padding:6px 8px;" onchange="loadSalesTrend()">
+                            <button class="btn btn-outline btn-sm" onclick="loadSalesTrend()">刷新</button>
                         </div>
                     </div>
-                    <div id="salesTrendChart" class="line-chart"></div>
+                    <div style="position:relative; height:300px;">
+                        <canvas id="salesTrendCanvas"></canvas>
+                    </div>
                     <div id="salesTrendSummary" class="chart-summary"></div>
                 </div>
                 <div class="card">
@@ -314,11 +316,6 @@
                     <div class="card-header"><h3>🏭 供应商对账</h3></div>
                     <div id="supplierRecon"></div>
                 </div>
-            </div>
-
-            <div class="card">
-                <div class="card-header"><h3>⚠️ 库存预警</h3><span id="alertCount"></span></div>
-                <div id="alertList"></div>
             </div>
 
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:20px;">
@@ -1267,7 +1264,10 @@ function switchPage(pageName) {
         }
     }
 
-    if (pageName === 'dashboard') loadDashboard();
+    if (pageName === 'dashboard') {
+        initDatePickers();
+        loadDashboard();
+    }
     else if (pageName === 'procurement') { loadPurchaseOrders(); }
     else if (pageName === 'inventory') { loadInventory(); loadInventoryLogs(); }
     else if (pageName === 'return') { loadReturnOrders(); }
@@ -1287,8 +1287,15 @@ document.querySelectorAll('.sidebar nav > a[data-page]').forEach(link => {
 // ============================================================
 // 仪表盘
 // ============================================================
-let salesTrendPeriod = 'day';
-
+function initDatePickers() {
+    const endInput = $('trendEndDate');
+    const startInput = $('trendStartDate');
+    if (endInput.value && startInput.value) return; // 用户已设过，保留
+    const today = new Date().toISOString().slice(0, 10);
+    const ago30 = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+    endInput.value = today;
+    startInput.value = ago30;
+}
 async function loadDashboard() {
     try {
         const data = await apiGet('/api/dashboard');
@@ -1361,13 +1368,6 @@ async function loadDashboard() {
     } catch(e) { toast('加载仪表盘失败: ' + e.message, 'error'); }
 }
 
-function setSalesTrendPeriod(period) {
-    salesTrendPeriod = period;
-    $('trendDayBtn').classList.toggle('active', period === 'day');
-    $('trendMonthBtn').classList.toggle('active', period === 'month');
-    loadSalesTrend();
-}
-
 async function loadAnalytics() {
     await Promise.allSettled([
         loadSalesTrend(),
@@ -1379,70 +1379,138 @@ async function loadAnalytics() {
     ]);
 }
 
+let salesTrendChart = null;
+
 async function loadSalesTrend() {
     try {
-        const result = await apiGet(`/api/stats/sales-trend?period=${salesTrendPeriod}`);
+        const startDate = $('trendStartDate').value || '';
+        const endDate = $('trendEndDate').value || '';
+        let url = '/api/stats/sales-trend?period=day';
+        if (startDate) url += '&start_date=' + encodeURIComponent(startDate);
+        if (endDate) url += '&end_date=' + encodeURIComponent(endDate);
+        const result = await apiGet(url);
         renderSalesTrend(result.data || []);
     } catch(e) {
-        $('salesTrendChart').innerHTML = `<div class="empty-state"><p>销售趋势加载失败</p></div>`;
+        $('salesTrendCanvas').style.display = 'none';
+        $('salesTrendSummary').innerHTML = '';
     }
 }
 
 function renderSalesTrend(data) {
+    if (salesTrendChart) { salesTrendChart.destroy(); salesTrendChart = null; }
+
     if (!data.length) {
-        $('salesTrendChart').innerHTML = '<div class="empty-state"><p>暂无销售趋势数据</p></div>';
-        $('salesTrendSummary').innerHTML = '';
+        $('salesTrendCanvas').style.display = 'none';
+        $('salesTrendSummary').innerHTML = '<span style="color:var(--text-muted);">暂无销售趋势数据</span>';
         return;
     }
 
-    const width = 760;
-    const height = 260;
-    const pad = { left: 58, right: 20, top: 20, bottom: 42 };
-    const values = data.map(d => Number(d.sales_amount || 0));
-    const maxVal = Math.max(...values, 1);
-    const innerW = width - pad.left - pad.right;
-    const innerH = height - pad.top - pad.bottom;
-    const points = data.map((d, i) => {
-        const x = pad.left + (data.length === 1 ? innerW / 2 : i * innerW / (data.length - 1));
-        const y = pad.top + innerH - (Number(d.sales_amount || 0) / maxVal) * innerH;
-        return { x, y, amount: Number(d.sales_amount || 0), label: d.label, order_count: d.order_count || 0 };
+    $('salesTrendCanvas').style.display = '';
+    const labels = data.map(d => d.label.slice(5)); // YYYY-MM-DD -> MM-DD
+    const amounts = data.map(d => Number(d.sales_amount || 0));
+    const orders = data.map(d => Number(d.order_count || 0));
+
+    const ctx = $('salesTrendCanvas').getContext('2d');
+    salesTrendChart = new Chart(ctx, {
+        type: 'bar',
+        data: {
+            labels: labels,
+            datasets: [{
+                label: '销售额 (¥)',
+                data: amounts,
+                type: 'line',
+                borderColor: '#4f46e5',
+                backgroundColor: 'rgba(79,70,229,0.08)',
+                borderWidth: 2.5,
+                pointRadius: 4,
+                pointBackgroundColor: '#4f46e5',
+                pointHoverRadius: 7,
+                pointHoverBackgroundColor: '#4338ca',
+                tension: 0.3,
+                fill: true,
+                yAxisID: 'ySales',
+                order: 1
+            }, {
+                label: '订单数',
+                data: orders,
+                backgroundColor: 'rgba(79,70,229,0.18)',
+                borderColor: 'rgba(79,70,229,0.3)',
+                borderWidth: 1,
+                borderRadius: 4,
+                yAxisID: 'yOrders',
+                order: 2
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            interaction: {
+                mode: 'index',
+                intersect: false
+            },
+            plugins: {
+                tooltip: {
+                    backgroundColor: 'rgba(30,41,59,0.92)',
+                    titleFont: { size: 13 },
+                    bodyFont: { size: 12 },
+                    padding: 12,
+                    cornerRadius: 8,
+                    callbacks: {
+                        label: function(ctx) {
+                            if (ctx.dataset.yAxisID === 'ySales') {
+                                return '销售额: ¥' + formatMoney(ctx.raw);
+                            }
+                            return '订单数: ' + ctx.raw + ' 单';
+                        }
+                    }
+                },
+                legend: {
+                    labels: {
+                        usePointStyle: true,
+                        pointStyleWidth: 8,
+                        padding: 20
+                    }
+                }
+            },
+            scales: {
+                x: {
+                    grid: { display: false },
+                    ticks: {
+                        maxTicksLimit: 12,
+                        font: { size: 11 }
+                    }
+                },
+                ySales: {
+                    type: 'linear',
+                    position: 'left',
+                    title: { display: true, text: '销售额 (¥)', font: { size: 12 } },
+                    grid: { color: '#f1f5f9' },
+                    ticks: {
+                        callback: function(v) { return v >= 1000 ? (v/1000).toFixed(1)+'k' : v; },
+                        font: { size: 11 }
+                    }
+                },
+                yOrders: {
+                    type: 'linear',
+                    position: 'right',
+                    title: { display: true, text: '订单数', font: { size: 12 } },
+                    grid: { display: false },
+                    ticks: { stepSize: 1, font: { size: 11 } },
+                    beginAtZero: true
+                }
+            }
+        }
     });
-    const polyline = points.map(p => `${p.x},${p.y}`).join(' ');
-    const yTicks = [0, 0.5, 1].map(rate => {
-        const y = pad.top + innerH - rate * innerH;
-        const value = maxVal * rate;
-        return `<g>
-            <line x1="${pad.left}" y1="${y}" x2="${width - pad.right}" y2="${y}" stroke="#e2e8f0" />
-            <text x="${pad.left - 10}" y="${y + 4}" text-anchor="end" font-size="11" fill="#64748b">${formatMoney(value)}</text>
-        </g>`;
-    }).join('');
-    const step = Math.max(1, Math.ceil(data.length / 6));
-    const xLabels = points.map((p, i) => i % step === 0 || i === points.length - 1
-        ? `<text x="${p.x}" y="${height - 14}" text-anchor="middle" font-size="11" fill="#64748b">${p.label.slice(salesTrendPeriod === 'month' ? 2 : 5)}</text>`
-        : '').join('');
-    const pointNodes = points.map(p => `
-        <circle cx="${p.x}" cy="${p.y}" r="4" fill="#4f46e5">
-            <title>${p.label} 销售额 ¥${formatMoney(p.amount)}，订单 ${p.order_count} 单</title>
-        </circle>`).join('');
 
-    $('salesTrendChart').innerHTML = `
-        <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="销售额趋势图" style="width:100%;height:260px;">
-            ${yTicks}
-            <line x1="${pad.left}" y1="${height - pad.bottom}" x2="${width - pad.right}" y2="${height - pad.bottom}" stroke="#cbd5e1" />
-            ${xLabels}
-            <polyline points="${polyline}" fill="none" stroke="#4f46e5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
-            <polygon points="${pad.left},${height - pad.bottom} ${polyline} ${width - pad.right},${height - pad.bottom}" fill="rgba(79,70,229,0.08)" />
-            ${pointNodes}
-        </svg>`;
-
+    // 统计摘要
     const totalAmount = data.reduce((sum, d) => sum + Number(d.sales_amount || 0), 0);
     const totalOrders = data.reduce((sum, d) => sum + Number(d.order_count || 0), 0);
-    const avgAmount = data.length ? totalAmount / data.length : 0;
+    const activeDays = data.filter(d => Number(d.order_count) > 0).length;
     $('salesTrendSummary').innerHTML = `
-        <span>统计区间：<strong>${data[0].label}</strong> 至 <strong>${data[data.length - 1].label}</strong></span>
-        <span>销售额：<strong>¥${formatMoney(totalAmount)}</strong></span>
-        <span>订单数：<strong>${totalOrders}</strong></span>
-        <span>平均：<strong>¥${formatMoney(avgAmount)}</strong></span>`;
+        <span>区间：<strong>${data[0].label}</strong> ~ <strong>${data[data.length-1].label}</strong></span>
+        <span>总销售额：<strong>¥${formatMoney(totalAmount)}</strong></span>
+        <span>总订单：<strong>${totalOrders} 单</strong></span>
+        <span>有单天数：<strong>${activeDays} 天</strong></span>`;
 }
 
 async function loadSalesRank() {
