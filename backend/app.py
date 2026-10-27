@@ -10,6 +10,7 @@ import os
 import sys
 import csv
 import io
+import math
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, send_from_directory, Response
 from flask_cors import CORS
@@ -34,7 +35,9 @@ def not_found(e):
     return jsonify({'error': '接口不存在'}), 404
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-app.config['SQLALCHEMY_DATABASE_URI'] = f'sqlite:///{os.path.join(BASE_DIR, "erp.db")}'
+app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get(
+    'ERP_DATABASE_URI', f'sqlite:///{os.path.join(BASE_DIR, "erp.db")}'
+)
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
 db = SQLAlchemy(app)
@@ -167,6 +170,7 @@ class Inventory(db.Model):
 class InventoryLog(db.Model):
     """库存变动日志"""
     __tablename__ = 'inventory_logs'
+    __table_args__ = (db.Index('ix_inventory_logs_product_created', 'product_id', 'created_at'),)
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False)
     change_type = db.Column(db.String(20), comment='变动类型: purchase_in/sales_out/adjust/inventory_check')
@@ -193,6 +197,7 @@ class InventoryLog(db.Model):
 class PurchaseOrder(db.Model):
     """采购订单表"""
     __tablename__ = 'purchase_orders'
+    __table_args__ = (db.Index('ix_purchase_orders_status_updated', 'status', 'updated_at'), db.Index('ix_purchase_orders_supplier', 'supplier_id'))
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     order_no = db.Column(db.String(50), unique=True, nullable=False, comment='订单编号')
     supplier_id = db.Column(db.Integer, db.ForeignKey('suppliers.id'), nullable=False)
@@ -222,6 +227,7 @@ class PurchaseOrder(db.Model):
 class PurchaseOrderItem(db.Model):
     """采购订单明细表"""
     __tablename__ = 'purchase_order_items'
+    __table_args__ = (db.Index('ix_purchase_items_order', 'order_id'),)
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     order_id = db.Column(db.Integer, db.ForeignKey('purchase_orders.id'), nullable=False)
     product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False)
@@ -244,6 +250,7 @@ class PurchaseOrderItem(db.Model):
 class SalesOrder(db.Model):
     """销售订单表"""
     __tablename__ = 'sales_orders'
+    __table_args__ = (db.Index('ix_sales_orders_status_updated', 'status', 'updated_at'), db.Index('ix_sales_orders_customer', 'customer_id'))
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     order_no = db.Column(db.String(50), unique=True, nullable=False, comment='订单编号')
     customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=False)
@@ -273,12 +280,14 @@ class SalesOrder(db.Model):
 class SalesOrderItem(db.Model):
     """销售订单明细表"""
     __tablename__ = 'sales_order_items'
+    __table_args__ = (db.Index('ix_sales_items_order', 'order_id'), db.Index('ix_sales_items_product', 'product_id'))
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     order_id = db.Column(db.Integer, db.ForeignKey('sales_orders.id'), nullable=False)
     product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False)
     quantity = db.Column(db.Integer, nullable=False, comment='销售数量')
     unit_price = db.Column(db.Float, nullable=False, comment='销售单价')
     subtotal = db.Column(db.Float, comment='小计金额')
+    cost_price = db.Column(db.Float, nullable=False, default=0, comment='销售时单位成本快照')
 
     product = db.relationship('Product')
 
@@ -288,7 +297,8 @@ class SalesOrderItem(db.Model):
             'product_id': self.product_id,
             'product_name': self.product.name if self.product else '',
             'quantity': self.quantity, 'unit_price': self.unit_price,
-            'subtotal': self.subtotal or (self.quantity * self.unit_price)
+            'subtotal': self.subtotal or (self.quantity * self.unit_price),
+            'cost_price': self.cost_price
         }
 
 
@@ -455,25 +465,56 @@ def update_inventory(product_id, change_qty, change_type, ref_no, remark=''):
     return True, '库存更新成功'
 
 
+def validate_order_items(raw_items, default_price_field):
+    """校验订单明细，拒绝空单、非正整数数量和非法单价。"""
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError('订单至少需要一条商品明细')
+
+    validated = []
+    for index, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f'第{index}条商品明细格式错误')
+        product_id = item.get('product_id')
+        quantity = item.get('quantity')
+        if isinstance(product_id, bool) or not isinstance(product_id, int) or product_id <= 0:
+            raise ValueError(f'第{index}条商品明细的商品ID无效')
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+            raise ValueError(f'第{index}条商品明细数量必须为正整数')
+
+        product = db.session.get(Product, product_id)
+        if not product:
+            raise ValueError(f'商品ID {product_id} 不存在')
+        raw_price = item.get('unit_price', getattr(product, default_price_field))
+        try:
+            unit_price = float(raw_price)
+        except (TypeError, ValueError):
+            raise ValueError(f'第{index}条商品明细单价无效')
+        if not math.isfinite(unit_price) or unit_price < 0:
+            raise ValueError(f'第{index}条商品明细单价必须是大于等于0的有效数字')
+        validated.append((product, quantity, unit_price))
+    return validated
+
+
 def get_stock_alerts():
     """获取库存预警列表"""
     results = db.session.query(
         Product, Inventory
-    ).outerjoin(Inventory, Product.id == Inventory.product_id).all()
+    ).outerjoin(Inventory, Product.id == Inventory.product_id).filter(
+        or_(Inventory.id.is_(None), Inventory.quantity <= Product.safety_stock)
+    ).order_by(Product.name.asc()).all()
 
     alerts = []
     for product, inv in results:
         qty = inv.quantity if inv else 0
-        if qty <= product.safety_stock:
-            alerts.append({
-                'product_id': product.id,
-                'product_name': product.name,
-                'product_code': product.code,
-                'current_stock': qty,
-                'safety_stock': product.safety_stock,
-                'gap': product.safety_stock - qty,
-                'level': '严重' if qty == 0 else '预警'
-            })
+        alerts.append({
+            'product_id': product.id,
+            'product_name': product.name,
+            'product_code': product.code,
+            'current_stock': qty,
+            'safety_stock': product.safety_stock,
+            'gap': product.safety_stock - qty,
+            'level': '严重' if qty == 0 else '预警'
+        })
     return alerts
 
 
@@ -1059,44 +1100,39 @@ def list_purchase_orders():
 
 @app.route('/api/purchase-orders', methods=['POST'])
 def create_purchase_order():
-    """创建采购订单"""
-    data = request.json
+    """创建采购订单：先校验所有明细，再一次性写入草稿。"""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': '请求内容必须是JSON对象'}), 400
+    supplier_id = data.get('supplier_id')
+    if isinstance(supplier_id, bool) or not isinstance(supplier_id, int) or supplier_id <= 0:
+        return jsonify({'error': '供应商ID无效'}), 400
+    if not db.session.get(Supplier, supplier_id):
+        return jsonify({'error': '供应商不存在'}), 404
+
     try:
-        with transaction():
-            order = PurchaseOrder(
-                order_no=generate_order_no('PO'),
-                supplier_id=data['supplier_id'],
-                status='draft',
-                remark=data.get('remark', '')
-            )
-            db.session.add(order)
-            db.session.flush()
-
-            total = 0
-            for item_data in data.get('items', []):
-                product = Product.query.get(item_data['product_id'])
-                if not product:
-                    raise ValueError(f'商品ID {item_data["product_id"]} 不存在')
-
-                unit_price = item_data.get('unit_price', product.purchase_price)
-                qty = item_data['quantity']
-                subtotal = qty * unit_price
-                total += subtotal
-
-                order_item = PurchaseOrderItem(
-                    order_id=order.id,
-                    product_id=item_data['product_id'],
-                    quantity=qty,
-                    unit_price=unit_price,
-                    subtotal=subtotal
-                )
-                db.session.add(order_item)
-
-            order.total_amount = total
-
-        return jsonify(order.to_dict()), 201
+        items = validate_order_items(data.get('items'), 'purchase_price')
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+
+    with transaction():
+        order = PurchaseOrder(
+            order_no=generate_order_no('PO'), supplier_id=supplier_id,
+            status='draft', remark=data.get('remark', '')
+        )
+        db.session.add(order)
+        db.session.flush()
+        total = 0
+        for product, quantity, unit_price in items:
+            subtotal = quantity * unit_price
+            total += subtotal
+            db.session.add(PurchaseOrderItem(
+                order_id=order.id, product_id=product.id, quantity=quantity,
+                unit_price=unit_price, subtotal=subtotal
+            ))
+        order.total_amount = round(total, 2)
+
+    return jsonify(order.to_dict()), 201
 
 
 @app.route('/api/purchase-orders/<int:oid>/receive', methods=['POST'])
@@ -1196,44 +1232,40 @@ def list_sales_orders():
 
 @app.route('/api/sales-orders', methods=['POST'])
 def create_sales_order():
-    """创建销售订单"""
-    data = request.json
+    """创建销售订单：先校验所有明细，再一次性写入草稿。"""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': '请求内容必须是JSON对象'}), 400
+    customer_id = data.get('customer_id')
+    if isinstance(customer_id, bool) or not isinstance(customer_id, int) or customer_id <= 0:
+        return jsonify({'error': '客户ID无效'}), 400
+    if not db.session.get(Customer, customer_id):
+        return jsonify({'error': '客户不存在'}), 404
+
     try:
-        with transaction():
-            order = SalesOrder(
-                order_no=generate_order_no('SO'),
-                customer_id=data['customer_id'],
-                status='draft',
-                remark=data.get('remark', '')
-            )
-            db.session.add(order)
-            db.session.flush()
-
-            total = 0
-            for item_data in data.get('items', []):
-                product = Product.query.get(item_data['product_id'])
-                if not product:
-                    raise ValueError(f'商品ID {item_data["product_id"]} 不存在')
-
-                unit_price = item_data.get('unit_price', product.sale_price)
-                qty = item_data['quantity']
-                subtotal = qty * unit_price
-                total += subtotal
-
-                order_item = SalesOrderItem(
-                    order_id=order.id,
-                    product_id=item_data['product_id'],
-                    quantity=qty,
-                    unit_price=unit_price,
-                    subtotal=subtotal
-                )
-                db.session.add(order_item)
-
-            order.total_amount = total
-
-        return jsonify(order.to_dict()), 201
+        items = validate_order_items(data.get('items'), 'sale_price')
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+
+    with transaction():
+        order = SalesOrder(
+            order_no=generate_order_no('SO'), customer_id=customer_id,
+            status='draft', remark=data.get('remark', '')
+        )
+        db.session.add(order)
+        db.session.flush()
+        total = 0
+        for product, quantity, unit_price in items:
+            subtotal = quantity * unit_price
+            total += subtotal
+            db.session.add(SalesOrderItem(
+                order_id=order.id, product_id=product.id, quantity=quantity,
+                unit_price=unit_price, subtotal=subtotal,
+                cost_price=product.purchase_price or 0
+            ))
+        order.total_amount = round(total, 2)
+
+    return jsonify(order.to_dict()), 201
 
 
 @app.route('/api/sales-orders/<int:oid>/confirm', methods=['POST'])
@@ -1445,6 +1477,114 @@ def adjust_inventory():
 # 路由 - 统计数据API
 # ============================================================
 
+def _assistant_tool_for_question(question):
+    """确定只读工具；模型不能选择或执行写操作。"""
+    normalized = question.lower()
+    if any(word in normalized for word in ('销量排行', '销售排行', '卖得最好', '热销', '销售排名')):
+        return 'sales_rank'
+    if any(word in normalized for word in ('销售额', '营业额', '销售趋势', '近30天销售', '最近30天销售')):
+        return 'sales_summary'
+    wants_inventory = any(word in normalized for word in ('库存', '缺货', '补货'))
+    if wants_inventory:
+        if any(word in normalized for word in ('预警', '缺货', '低库存', '补货', '哪些商品')):
+            return 'inventory_alerts'
+        products = Product.query.all()
+        for product in products:
+            if product.name.lower() in normalized or product.code.lower() in normalized:
+                return ('product_stock', product.id)
+        return 'inventory_summary'
+    return None
+
+
+@app.route('/api/agent/ask', methods=['POST'])
+def ask_agent():
+    """只读进销存助手：意图路由到白名单工具，AI只负责总结工具证据。"""
+    try:
+        from .agent import create_answer
+    except ImportError:
+        from agent import create_answer
+
+    body = request.get_json(silent=True)
+    question = body.get('question', '').strip() if isinstance(body, dict) else ''
+    if not question:
+        return jsonify({'error': '请输入问题'}), 400
+    if len(question) > 200:
+        return jsonify({'error': '问题长度不能超过200个字符'}), 400
+
+    selected = _assistant_tool_for_question(question)
+    tool_id = None
+    if isinstance(selected, tuple):
+        tool_name, tool_id = selected
+    else:
+        tool_name = selected
+
+    if tool_name == 'inventory_alerts':
+        alerts = get_stock_alerts()
+        tool_data = {'items': [{**item, 'suggested_replenishment': max(0, item['safety_stock'] * 2 - item['current_stock'])} for item in alerts], 'formula': '建议补至安全库存的2倍'}
+        description = '读取低库存商品并估算补至安全库存2倍的数量'
+    elif tool_name == 'product_stock':
+        product = db.session.get(Product, tool_id)
+        inventory = Inventory.query.filter_by(product_id=tool_id).first()
+        quantity = inventory.quantity if inventory else 0
+        tool_data = {'product': {
+            'product_id': product.id,
+            'product_name': product.name,
+            'product_code': product.code,
+            'unit': product.unit,
+            'current_stock': quantity,
+            'safety_stock': product.safety_stock,
+            'status': product._stock_status(inventory)
+        }}
+        description = '读取指定商品的实时库存和安全库存'
+    elif tool_name == 'inventory_summary':
+        product_count = Product.query.count()
+        alert_count = len(get_stock_alerts())
+        inventory_value = db.session.query(func.coalesce(func.sum(Inventory.quantity * Product.purchase_price), 0)).join(Product, Inventory.product_id == Product.id).scalar() or 0
+        tool_data = {'product_count': product_count, 'alert_count': alert_count, 'inventory_value': round(float(inventory_value), 2)}
+        description = '读取商品总数、库存预警数量和库存估值'
+    elif tool_name == 'sales_rank':
+        rows = db.session.query(
+            Product.name,
+            func.sum(SalesOrderItem.quantity),
+            func.sum(SalesOrderItem.subtotal)
+        ).join(SalesOrderItem, Product.id == SalesOrderItem.product_id
+        ).join(SalesOrder, SalesOrderItem.order_id == SalesOrder.id
+        ).filter(SalesOrder.status.in_(['shipped', 'completed'])
+        ).group_by(Product.id
+        ).order_by(func.sum(SalesOrderItem.quantity).desc()).limit(10).all()
+        tool_data = {
+            'items': [{
+                'product_name': name,
+                'total_quantity': int(quantity or 0),
+                'total_amount': round(float(amount or 0), 2)
+            } for name, quantity, amount in rows],
+            'scope': '系统累计已发货及已完成销售订单'
+        }
+        description = '查询累计商品销量排行'
+    elif tool_name == 'sales_summary':
+        start = datetime.now() - timedelta(days=30)
+        rows = db.session.query(
+            func.coalesce(func.sum(SalesOrder.total_amount), 0),
+            func.count(SalesOrder.id)
+        ).filter(
+            SalesOrder.status.in_(['shipped', 'completed']),
+            SalesOrder.updated_at >= start
+        ).first()
+        tool_data = {
+            'sales_amount': round(float(rows[0] or 0), 2),
+            'order_count': int(rows[1] or 0),
+            'scope': '近30天，按订单更新时间统计已发货及已完成订单'
+        }
+        description = '汇总近30天已发货或已完成销售订单'
+    else:
+        tool_name = 'help'
+        tool_data = {'available': ['库存预警与补货建议', '指定商品实时库存', '商品销量排行', '近30天销售额']}
+        description = '展示可查询的问题类型'
+
+    answer, mode, warning = create_answer(question, tool_name, tool_data)
+    return jsonify({'answer': answer, 'mode': mode, 'tool': {'name': tool_name, 'description': description}, 'evidence': tool_data, 'warning': warning, 'read_only': True})
+
+
 @app.route('/api/stats/sales-rank', methods=['GET'])
 def sales_rank():
     """商品销售排行"""
@@ -1563,7 +1703,7 @@ def profit_products():
     start_date, end_date = _date_range(default_days=90)
 
     sales_amount_expr = func.coalesce(func.sum(SalesOrderItem.quantity * SalesOrderItem.unit_price), 0)
-    cost_amount_expr = func.coalesce(func.sum(SalesOrderItem.quantity * Product.purchase_price), 0)
+    cost_amount_expr = func.coalesce(func.sum(SalesOrderItem.quantity * SalesOrderItem.cost_price), 0)
     qty_expr = func.coalesce(func.sum(SalesOrderItem.quantity), 0)
 
     rows = db.session.query(
@@ -1600,7 +1740,7 @@ def profit_orders():
     start_date, end_date = _date_range(default_days=90)
 
     sales_amount_expr = func.coalesce(func.sum(SalesOrderItem.quantity * SalesOrderItem.unit_price), 0)
-    cost_amount_expr = func.coalesce(func.sum(SalesOrderItem.quantity * Product.purchase_price), 0)
+    cost_amount_expr = func.coalesce(func.sum(SalesOrderItem.quantity * SalesOrderItem.cost_price), 0)
 
     rows = db.session.query(
         SalesOrder.id,
@@ -2445,9 +2585,47 @@ def batch_delete_overflow_reports():
     db.session.commit()
     return jsonify({'message': f'成功删除{deleted}个报溢单', 'deleted': deleted})
 
+def ensure_sales_cost_snapshot_column():
+    """Add and backfill the historical cost column on existing SQLite databases."""
+    columns = {
+        row[1] for row in db.session.execute(text('PRAGMA table_info(sales_order_items)')).fetchall()
+    }
+    if 'cost_price' not in columns:
+        db.session.execute(text(
+            'ALTER TABLE sales_order_items ADD COLUMN cost_price FLOAT NOT NULL DEFAULT 0'
+        ))
+        # Existing rows have no recorded historical cost; preserve the best available
+        # estimate once at migration time. New rows store the cost when the order is made.
+        db.session.execute(text(
+            'UPDATE sales_order_items SET cost_price = COALESCE('
+            '(SELECT products.purchase_price FROM products '
+            'WHERE products.id = sales_order_items.product_id), 0)'
+        ))
+        db.session.commit()
+
+
+def ensure_query_indexes():
+    """Add indexes for existing databases without requiring a destructive rebuild."""
+    statements = [
+        'CREATE INDEX IF NOT EXISTS ix_inventory_logs_product_created ON inventory_logs(product_id, created_at)',
+        'CREATE INDEX IF NOT EXISTS ix_purchase_orders_status_updated ON purchase_orders(status, updated_at)',
+        'CREATE INDEX IF NOT EXISTS ix_purchase_orders_supplier ON purchase_orders(supplier_id)',
+        'CREATE INDEX IF NOT EXISTS ix_purchase_items_order ON purchase_order_items(order_id)',
+        'CREATE INDEX IF NOT EXISTS ix_sales_orders_status_updated ON sales_orders(status, updated_at)',
+        'CREATE INDEX IF NOT EXISTS ix_sales_orders_customer ON sales_orders(customer_id)',
+        'CREATE INDEX IF NOT EXISTS ix_sales_items_order ON sales_order_items(order_id)',
+        'CREATE INDEX IF NOT EXISTS ix_sales_items_product ON sales_order_items(product_id)',
+    ]
+    for statement in statements:
+        db.session.execute(text(statement))
+    db.session.commit()
+
+
 if __name__ == '__main__':
     with app.app_context():
         db.create_all()
+        ensure_sales_cost_snapshot_column()
+        ensure_query_indexes()
         init_demo_data()
     print('=' * 60)
     print('  企业进销存智能管理系统 后端服务启动')

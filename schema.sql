@@ -133,6 +133,7 @@ CREATE TABLE IF NOT EXISTS sales_order_items (
     quantity   INTEGER NOT NULL,                        -- 销售数量
     unit_price FLOAT NOT NULL,                          -- 销售单价
     subtotal   FLOAT,                                   -- 小计金额
+    cost_price FLOAT NOT NULL DEFAULT 0,                -- 销售时单位成本快照
     FOREIGN KEY (order_id) REFERENCES sales_orders(id),
     FOREIGN KEY (product_id) REFERENCES products(id)
 );
